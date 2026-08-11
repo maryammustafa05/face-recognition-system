@@ -2,6 +2,12 @@
 __pycache__/
 *.py[codz]
 *$py.class
+*.pyc
+data/faces.db
+data/face_images/
+logs/
+.vscode/
+venv/
 
 # C extensions
 *.so
