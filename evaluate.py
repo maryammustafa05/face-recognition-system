@@ -21,6 +21,7 @@ Test dataset layout (stays LOCAL — never uploaded anywhere):
   otherwise the results are inflated.
 
 Usage:
+    python evaluate.py --company <company_id> --setup     # create the test folders
     python evaluate.py --company <company_id>
     python evaluate.py --company <company_id> --dataset dataset/test --threshold 0.5
 
@@ -28,6 +29,13 @@ Outputs go to logs/evaluation/<timestamp>/ (logs/ is gitignored):
     metrics.json, predictions.csv, confusion_matrix_arcface.png,
     confusion_matrix_baseline.png, threshold_sweep.png
 """
+
+# TensorFlow MUST be imported before pandas/pyarrow on Windows: pyarrow ships its
+# own msvcp140.dll, and if that loads first TensorFlow fails with
+# "DLL load failed while importing _pywrap_tensorflow_internal".
+import os as _os
+_os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")  # DeepFace/ArcFace needs tf-keras, not Keras 3
+import tensorflow  # noqa: F401,E402  (import order matters, keep first)
 
 import argparse
 import csv
@@ -244,16 +252,39 @@ def main():
     ap.add_argument("--company", required=True, help="company_id whose registered persons to match against")
     ap.add_argument("--dataset", default=os.path.join(BASE_DIR, "dataset", "test"))
     ap.add_argument("--threshold", type=float, default=COSINE_THRESHOLD)
+    ap.add_argument("--setup", action="store_true",
+                    help="create dataset/test/<person_id>/ and unknown/ folders for registered persons, then exit")
     args = ap.parse_args()
-
-    samples = load_test_set(args.dataset)
-    if not samples:
-        print(f"No images found in {args.dataset}. See the layout in this file's docstring.")
-        return
 
     from database import load_company_face_encodings
     known_encodings, known_metadata = load_company_face_encodings(args.company)
     registered_ids = {m["person_id"] for m in known_metadata}
+
+    if args.setup:
+        os.makedirs(os.path.join(args.dataset, UNKNOWN), exist_ok=True)
+        for pid in sorted(registered_ids):
+            os.makedirs(os.path.join(args.dataset, pid), exist_ok=True)
+        print(f"Created test folders in {args.dataset}:")
+        for pid in sorted(registered_ids):
+            name = next(m["name"] for m in known_metadata if m["person_id"] == pid)
+            print(f"  {pid}/   <- test photos of {name}")
+        print(f"  {UNKNOWN}/   <- photos of people who are NOT registered")
+        if not registered_ids:
+            print(f"[warn] No registered persons found for company '{args.company}'. "
+                  "Register people in the app first, then run --setup again.")
+        print("\nAdd the photos, then run without --setup to evaluate.")
+        return
+
+    samples = load_test_set(args.dataset) if os.path.isdir(args.dataset) else []
+    if not samples:
+        print(f"No test images found in: {args.dataset}\n")
+        print("Create the folders automatically with:")
+        print(f"    python evaluate.py --company {args.company} --setup\n")
+        print("Then put photos in them:")
+        print("    dataset/test/<person_id>/   photos of registered people "
+              "(different from the registration photos)")
+        print("    dataset/test/unknown/       photos of people who are NOT registered")
+        return
 
     n_known = sum(1 for _, t in samples if t != UNKNOWN)
     print(f"Test images: {len(samples)}  (known: {n_known}, unknown: {len(samples) - n_known})")

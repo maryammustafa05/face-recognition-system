@@ -10,6 +10,7 @@ psycopg2-binary
 
 # Admin dashboard
 streamlit==1.35.0
+pyarrow<18          # pyarrow 18+ needs NumPy 2; this project uses NumPy 1.26
 
 # REST API
 fastapi

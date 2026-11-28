@@ -81,7 +81,7 @@ class FaceRecognitionCamera:
             cap = cv2.VideoCapture(self.source)
 
         if not cap.isOpened():
-            self.last_error = f"Cannot open: {self.source}"
+            self.last_error = f"Cannot open camera source '{self.source}'"
             self._running = False
             return
 

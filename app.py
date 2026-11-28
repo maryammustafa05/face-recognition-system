@@ -3,6 +3,13 @@ app.py - Admin Dashboard
 Run with: streamlit run app.py
 """
 
+# TensorFlow MUST be imported before pandas/pyarrow on Windows: pyarrow ships its
+# own msvcp140.dll, and if that loads first TensorFlow fails with
+# "DLL load failed while importing _pywrap_tensorflow_internal".
+import os as _os
+_os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")  # DeepFace/ArcFace needs tf-keras, not Keras 3
+import tensorflow  # noqa: F401,E402  (import order matters, keep first)
+
 import streamlit as st
 import cv2
 import pandas as pd
@@ -187,7 +194,10 @@ def page_companies():
                     st.success(msg)
                     if adm_user and adm_pass:
                         ok, amsg = create_company_admin(adm_user, adm_pass, cid.strip())
-                        st.success(amsg) if ok else st.error(amsg)
+                        if ok:
+                            st.success(amsg)
+                        else:
+                            st.error(amsg)
                     st.rerun()
                 else:
                     st.error(msg)
@@ -301,12 +311,18 @@ def page_cameras():
         if st.form_submit_button("➕ Add Camera", use_container_width=True, type="primary"):
             if not cam_id or not cam_name or not cam_loc or not cam_url:
                 st.error("All required fields must be filled.")
+            elif not (cam_url.strip().isdigit() or "://" in cam_url):
+                st.error("Invalid camera source. Use a webcam index like 0 (laptop camera) "
+                         "or 1 (USB camera), or a stream URL like rtsp://...")
             else:
                 success, msg = add_camera(
                     cam_id.strip(), company_id, cam_name.strip(),
                     cam_loc.strip(), cam_url.strip(), cam_desc, cam_type
                 )
-                st.success(msg) if success else st.error(msg)
+                if success:
+                    st.success(msg)
+                else:
+                    st.error(msg)
                 if success:
                     st.rerun()
 
@@ -345,6 +361,10 @@ def page_cameras():
         status     = "🟢 Running" if is_running else "🔴 Stopped"
 
         with st.expander(f"📷 {cam['name']}  |  📍 {cam['location']}  |  {status}"):
+            if inst and not is_running and inst.last_error:
+                st.error(f"Camera failed to start: {inst.last_error}. "
+                         "For a laptop webcam the URL should be 0. "
+                         "Delete this camera and add it again with the correct source.")
             col1, col2, col3 = st.columns([2, 2, 1])
             with col1:
                 st.markdown(f"**ID:** `{cam['camera_id']}`")
