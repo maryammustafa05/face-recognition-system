@@ -1,106 +1,52 @@
 """
-face_utils.py - Core face processing utilities (DeepFace version)
+face_utils.py - Face processing using DeepFace + ArcFace
 
-LEARNING NOTE:
-  DeepFace works differently from the old face_recognition library:
-
-  OLD WAY (face_recognition / dlib):
-    - Converts face → 128 numbers → compare numbers
-    - One fixed model, decent accuracy
-
-  NEW WAY (DeepFace):
-    - Uses deep neural networks (like ArcFace, VGG-Face, Facenet)
-    - Converts face → 512 numbers (more detail = better accuracy)
-    - We use ArcFace model — currently one of the best in the world
-    - Also handles face DETECTION separately using RetinaFace or OpenCV
-
-  FLOW:
-    1. DETECT  → Find face location in image (bounding box)
-    2. EMBED   → Convert face region to a 512-number vector (embedding)
-    3. COMPARE → Cosine similarity between two vectors (1.0 = identical)
+Flow:
+  1. DETECT   - Find faces in frame
+  2. EMBED    - Convert face to 512 numbers (embedding)
+  3. COMPARE  - Cosine similarity against stored embeddings
 """
 
 import cv2
 import numpy as np
 import os
-import json
 from datetime import datetime
-
-# DeepFace imports
 from deepface import DeepFace
-from deepface.modules import detection as deepface_detection
 
 from config import (
-    RECOGNITION_TOLERANCE, MIN_FACE_SIZE,
-    FACE_IMAGES_DIR, COLOR_KNOWN, COLOR_UNKNOWN, COLOR_TEXT
+    FACE_IMAGES_DIR, COLOR_KNOWN, COLOR_UNKNOWN, COLOR_TEXT,
+    EMBEDDING_MODEL, DETECTOR_BACKEND, COSINE_THRESHOLD, MIN_FACE_SIZE
 )
-
-# ─── Model Configuration ──────────────────────────────────────────────────────
-# ArcFace = best accuracy for real-world use
-# Other options: "VGG-Face", "Facenet", "Facenet512", "SFace"
-EMBEDDING_MODEL = "ArcFace"
-
-# Face detector: "opencv" = fastest, "retinaface" = most accurate
-# Use "opencv" for live camera (speed), "retinaface" for registration (accuracy)
-DETECTOR_BACKEND = "opencv"
-
-# Cosine similarity threshold (0.0 to 1.0)
-# Higher = stricter. ArcFace works well at 0.68
-COSINE_THRESHOLD = 0.68
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# ENCODING  (called during registration)
+# ENCODING
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def get_face_encoding_from_image(image_path):
-    """
-    Load an image file and extract the face embedding using DeepFace + ArcFace.
-
-    Returns:
-        (embedding: numpy array of 512 floats, message: str)
-        or (None, error_message) if failed
-
-    LEARNING NOTE:
-        DeepFace.represent() does two things in one call:
-          1. Detects the face location
-          2. Runs the neural network to get the embedding
-        It returns a list — one dict per face found.
-        Each dict has: {"embedding": [...], "facial_area": {...}}
-    """
+    """Extract face embedding from an image file."""
     try:
         results = DeepFace.represent(
             img_path=image_path,
             model_name=EMBEDDING_MODEL,
-            detector_backend="retinaface",  # More accurate for registration
-            enforce_detection=True,          # Raise error if no face found
-            align=True,                      # Align face for better accuracy
+            detector_backend="opencv",
+            enforce_detection=True,
+            align=True,
         )
-
-        if len(results) == 0:
-            return None, "No face detected. Please use a clear front-facing photo."
-
+        if not results:
+            return None, "No face detected. Use a clear front-facing photo."
         if len(results) > 1:
-            return None, "Multiple faces detected. Please upload a photo with only one person."
-
-        embedding = np.array(results[0]["embedding"])
-        return embedding, "Success"
-
-    except ValueError as e:
-        # DeepFace raises ValueError when no face is found
-        return None, "No face detected in the image. Please use a clear, well-lit front-facing photo."
+            return None, "Multiple faces detected. Only one person per photo."
+        return np.array(results[0]["embedding"]), "Success"
+    except ValueError:
+        return None, "No face detected. Use a clear, well-lit front-facing photo."
     except Exception as e:
-        return None, f"Error processing image: {str(e)}"
+        return None, f"Error: {str(e)}"
 
 
 def get_face_encoding_from_frame(frame):
-    """
-    Extract face embedding from a live OpenCV frame (for camera registration).
-
-    Returns (embedding, message).
-    """
+    """Extract face embedding from a live camera frame."""
     try:
-        # DeepFace accepts BGR frames directly (handles conversion internally)
         results = DeepFace.represent(
             img_path=frame,
             model_name=EMBEDDING_MODEL,
@@ -108,59 +54,35 @@ def get_face_encoding_from_frame(frame):
             enforce_detection=True,
             align=True,
         )
-
         if not results:
-            return None, "No face detected in frame. Please look directly at the camera."
-
+            return None, "No face detected. Look directly at camera."
         if len(results) > 1:
-            return None, "Multiple faces detected. Please ensure only one person is in frame."
-
-        embedding = np.array(results[0]["embedding"])
-        return embedding, "Success"
-
+            return None, "Multiple faces detected. One person only."
+        return np.array(results[0]["embedding"]), "Success"
     except ValueError:
-        return None, "No face detected. Please look directly at the camera with good lighting."
+        return None, "No face detected. Look directly at camera with good lighting."
     except Exception as e:
         return None, f"Error: {str(e)}"
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# RECOGNITION  (called every frame during live camera)
+# RECOGNITION
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def recognize_faces_in_frame(frame, known_encodings, known_metadata, scale=0.5):
     """
-    Process one video frame: detect all faces and recognize each one.
-
-    Args:
-        frame:           OpenCV BGR image
-        known_encodings: list of numpy arrays (embeddings from DB)
-        known_metadata:  list of dicts with person info
-        scale:           resize factor for speed (0.5 = half size)
-
-    Returns:
-        results:          list of recognition result dicts
-        annotated_frame:  frame with boxes and labels drawn
-
-    LEARNING NOTE:
-        For LIVE camera we use a two-step approach:
-          Step 1 → Detect faces with OpenCV (fast, runs every frame)
-          Step 2 → Get embedding and compare (slightly slower)
-
-        We resize DOWN for detection speed, then scale coordinates back UP.
+    Process one video frame — detect and recognize all faces.
+    Returns results list and annotated frame.
     """
     results = []
-
-    # Step 1: Resize for faster detection
     small_frame = cv2.resize(frame, (0, 0), fx=scale, fy=scale)
 
     try:
-        # Step 2: Detect faces + get embeddings in one DeepFace call
         df_results = DeepFace.represent(
             img_path=small_frame,
             model_name=EMBEDDING_MODEL,
             detector_backend=DETECTOR_BACKEND,
-            enforce_detection=False,   # Don't crash if no face found
+            enforce_detection=False,
             align=True,
         )
     except Exception:
@@ -168,94 +90,78 @@ def recognize_faces_in_frame(frame, known_encodings, known_metadata, scale=0.5):
 
     for face_data in df_results:
         embedding = np.array(face_data["embedding"])
-        area = face_data.get("facial_area", {})
+        area      = face_data.get("facial_area", {})
 
-        # Get face location from DeepFace result
         x = area.get("x", 0)
         y = area.get("y", 0)
         w = area.get("w", 0)
         h = area.get("h", 0)
 
-        # Filter tiny/unclear faces
+        # With enforce_detection=False, DeepFace returns the WHOLE frame as a
+        # "face" (confidence 0) when nothing is detected — skip those so an
+        # empty scene doesn't produce phantom "Unknown" detections.
+        if face_data.get("face_confidence", 1) == 0:
+            continue
+        if w >= small_frame.shape[1] and h >= small_frame.shape[0]:
+            continue
+
         if h < MIN_FACE_SIZE * scale:
             continue
 
-        # Scale coordinates back to original frame size
         left   = int(x / scale)
         top    = int(y / scale)
         right  = int((x + w) / scale)
         bottom = int((y + h) / scale)
 
-        # Step 3: Compare embedding against all known faces
-        identity = _match_embedding(embedding, known_encodings, known_metadata)
+        identity          = _match_embedding(embedding, known_encodings, known_metadata)
         identity["location"] = (top, right, bottom, left)
         results.append(identity)
 
-    # Step 4: Draw boxes and labels
     annotated_frame = _draw_annotations(frame.copy(), results)
-
     return results, annotated_frame
 
+
 def _match_embedding(embedding, known_encodings, known_metadata):
-    """
-    Compare a face embedding against all registered faces.
-    """
-    # Always return the embedding so pending approvals can store it
+    """Compare embedding against all known faces using cosine similarity."""
     unknown_result = {
         "person_id":  "UNKNOWN",
         "name":       "Unknown Person",
         "department": "",
         "status":     "Unknown",
         "confidence": 0.0,
-        "embedding":  embedding,  # ← always pass embedding back
+        "embedding":  embedding,
     }
 
     if not known_encodings:
         return unknown_result
 
-    # Compute cosine similarity with all known faces
-    similarities = []
-    for known_enc in known_encodings:
-        similarity = _cosine_similarity(embedding, known_enc)
-        similarities.append(similarity)
-
-    best_idx = int(np.argmax(similarities))
-    best_score = similarities[best_idx]
+    similarities = [_cosine_similarity(embedding, enc) for enc in known_encodings]
+    best_idx     = int(np.argmax(similarities))
+    best_score   = similarities[best_idx]
 
     if best_score >= COSINE_THRESHOLD:
-        confidence = round(best_score * 100, 1)
         person = known_metadata[best_idx]
         return {
             "person_id":  person["person_id"],
             "name":       person["name"],
             "department": person["department"],
             "status":     "Known",
-            "confidence": confidence,
+            "confidence": round(best_score * 100, 1),
             "embedding":  None,
         }
 
-    # Below threshold — unknown but embedding is stored for admin approval
     unknown_result["embedding"] = embedding
     return unknown_result
 
 
-def _cosine_similarity(vec_a, vec_b):
-    """
-    Compute cosine similarity between two vectors.
-    Result: 0.0 (different) to 1.0 (identical)
-
-    Formula: (A · B) / (|A| × |B|)
-    """
-    a = np.array(vec_a, dtype=np.float64)
-    b = np.array(vec_b, dtype=np.float64)
-
-    dot_product = np.dot(a, b)
-    magnitude   = np.linalg.norm(a) * np.linalg.norm(b)
-
-    if magnitude == 0:
+def _cosine_similarity(a, b):
+    """Cosine similarity between two vectors. Returns 0.0 to 1.0."""
+    a = np.array(a, dtype=np.float64)
+    b = np.array(b, dtype=np.float64)
+    norm = np.linalg.norm(a) * np.linalg.norm(b)
+    if norm == 0:
         return 0.0
-
-    return float(dot_product / magnitude)
+    return float(np.dot(a, b) / norm)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -263,17 +169,15 @@ def _cosine_similarity(vec_a, vec_b):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def _draw_annotations(frame, results):
-    """Draw bounding boxes and name labels on the video frame."""
+    """Draw bounding boxes and name labels on frame."""
     for result in results:
         top, right, bottom, left = result["location"]
         is_known = result["status"] == "Known"
-        color = COLOR_KNOWN if is_known else COLOR_UNKNOWN
+        color    = COLOR_KNOWN if is_known else COLOR_UNKNOWN
 
-        # Bounding box
         cv2.rectangle(frame, (left, top), (right, bottom), color, 2)
 
-        # Label text
-        label = result["name"]
+        label      = result["name"]
         if is_known:
             label += f"  {result['confidence']}%"
 
@@ -282,7 +186,6 @@ def _draw_annotations(frame, results):
                       (left, bottom - 30),
                       (left + label_size[0] + 10, bottom),
                       color, cv2.FILLED)
-
         cv2.putText(frame, label,
                     (left + 5, bottom - 8),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.6,
@@ -301,17 +204,9 @@ def _draw_annotations(frame, results):
 # ═══════════════════════════════════════════════════════════════════════════════
 
 def save_face_image(image_source, person_id, is_file=True):
-    """
-    Save a face image to the face_images directory.
-
-    Args:
-        image_source: file path (str) or numpy array (frame)
-        person_id:    used to name the file
-        is_file:      True if image_source is a path, False if it's a frame
-    """
-    filename = f"{person_id}_{datetime.now().strftime('%Y%m%d%H%M%S')}.jpg"
+    """Save face image to face_images directory."""
+    filename  = f"{person_id}_{datetime.now().strftime('%Y%m%d%H%M%S')}.jpg"
     save_path = os.path.join(FACE_IMAGES_DIR, filename)
-
     try:
         if is_file:
             import shutil
@@ -320,21 +215,21 @@ def save_face_image(image_source, person_id, is_file=True):
             cv2.imwrite(save_path, image_source)
         return save_path
     except Exception as e:
-        print(f"[face_utils] Could not save image: {e}")
+        print(f"[face_utils] Image save error: {e}")
         return ""
 
 
 def save_snapshot(frame, label="unknown"):
-    """Save a snapshot of an unknown person's face."""
+    """Save snapshot of unknown person."""
     snapshots_dir = os.path.join(FACE_IMAGES_DIR, "snapshots")
     os.makedirs(snapshots_dir, exist_ok=True)
-    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    ts   = datetime.now().strftime("%Y%m%d_%H%M%S")
     path = os.path.join(snapshots_dir, f"{label}_{ts}.jpg")
     cv2.imwrite(path, frame)
     return path
 
 
 def validate_image_has_face(image_path):
-    """Quick check: does this image contain exactly one clear face?"""
+    """Check if image contains exactly one face."""
     encoding, message = get_face_encoding_from_image(image_path)
     return encoding is not None, message

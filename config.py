@@ -1,54 +1,64 @@
+"""
+config.py - Central configuration for Face Recognition System
+"""
 
 import os
+import secrets
 
-# ─── PATHS ────────────────────────────────────────────────────────────────────
+# Secrets (DB password, admin login, API key) are read from a local .env file
+# that is NOT committed to git. Copy .env.example to .env and fill it in.
+try:
+    from dotenv import load_dotenv
+    load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
+except ImportError:
+    pass  # fall back to real environment variables
+
+# ─── BASE PATHS ───────────────────────────────────────────────────────────────
 BASE_DIR        = os.path.dirname(os.path.abspath(__file__))
-DATA_DIR        = os.path.join(BASE_DIR, "data")
-FACE_IMAGES_DIR = os.path.join(DATA_DIR, "face_images")
-DB_PATH         = os.path.join(DATA_DIR, "faces.db")
+FACE_IMAGES_DIR = os.path.join(BASE_DIR, "data", "face_images")
 EXPORTS_DIR     = os.path.join(BASE_DIR, "logs", "exports")
 
+os.makedirs(FACE_IMAGES_DIR, exist_ok=True)
+os.makedirs(EXPORTS_DIR, exist_ok=True)
+
+# ─── POSTGRESQL DATABASE ──────────────────────────────────────────────────────
+DB_HOST     = os.getenv("DB_HOST", "localhost")
+DB_PORT     = os.getenv("DB_PORT", "5432")
+DB_NAME     = os.getenv("DB_NAME", "face_recognition_db")
+DB_USER     = os.getenv("DB_USER", "postgres")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "")
+
+DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
+
 # ─── CAMERA SETTINGS ──────────────────────────────────────────────────────────
-# 0 = default webcam, 1 = USB camera
-# For IP camera: "rtsp://username:password@ip_address:port/stream"
-CAMERA_SOURCE = 0
-CAMERA_NAME   = "Main Camera"
+FRAME_SKIP                      = 5
+DUPLICATE_LOG_INTERVAL_SECONDS  = 60
 
-# Process every Nth frame (1 = all frames, 2 = every other, etc.)
-# Higher = faster but slightly less responsive
-FRAME_SKIP = 3
-
-# ─── DEEPFACE RECOGNITION SETTINGS ───────────────────────────────────────────
-# Cosine similarity threshold (0.0 to 1.0)
-# Higher = stricter match required
-# ArcFace recommended range: 0.65 – 0.72
+# ─── FACE RECOGNITION ─────────────────────────────────────────────────────────
 RECOGNITION_TOLERANCE = 0.68
+MIN_FACE_SIZE         = 60
+EMBEDDING_MODEL       = "ArcFace"
+DETECTOR_BACKEND      = "opencv"
+COSINE_THRESHOLD      = 0.68
 
-# Minimum face height in pixels — ignore tiny/far-away faces
-MIN_FACE_SIZE = 60
+# ─── ADMIN ────────────────────────────────────────────────────────────────────
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 
-# LEARNING NOTE:
-#   DETECTION_MODEL is no longer needed — DeepFace handles detection internally.
-#   We kept RECOGNITION_TOLERANCE as the main tuning knob.
+if not DB_PASSWORD or not ADMIN_PASSWORD:
+    print("[config] WARNING: DB_PASSWORD / ADMIN_PASSWORD not set. "
+          "Copy .env.example to .env and fill in your values.")
 
-# ─── DUPLICATE LOG PREVENTION ────────────────────────────────────────────────
-# Don't log the same person again within this many seconds
-DUPLICATE_LOG_INTERVAL_SECONDS = 60
-
-# ─── ADMIN CREDENTIALS ────────────────────────────────────────────────────────
-# IMPORTANT: Change these before deploying to any real environment!
-ADMIN_USERNAME = "admin"
-ADMIN_PASSWORD = "admin123"
-
-# ─── UI SETTINGS ──────────────────────────────────────────────────────────────
+# ─── APP ──────────────────────────────────────────────────────────────────────
 APP_TITLE = "Smart Face Recognition System"
 APP_ICON  = "🎯"
 
-# Bounding box colors (BGR format for OpenCV)
-COLOR_KNOWN   = (0, 255, 0)      # Green for recognized persons
-COLOR_UNKNOWN = (0, 0, 255)      # Red for unknown persons
-COLOR_TEXT    = (255, 255, 255)  # White text labels
+# ─── COLORS (OpenCV BGR) ──────────────────────────────────────────────────────
+COLOR_KNOWN   = (0, 255, 0)
+COLOR_UNKNOWN = (0, 0, 255)
+COLOR_TEXT    = (255, 255, 255)
 
-# ─── AUTO-CREATE DIRECTORIES ──────────────────────────────────────────────────
-os.makedirs(FACE_IMAGES_DIR, exist_ok=True)
-os.makedirs(EXPORTS_DIR, exist_ok=True)
+# ─── API ──────────────────────────────────────────────────────────────────────
+# If not set, a random key is generated (API tokens then reset on every restart)
+API_SECRET_KEY   = os.getenv("API_SECRET_KEY") or secrets.token_hex(32)
+API_TOKEN_EXPIRE = 60  # minutes

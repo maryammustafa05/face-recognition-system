@@ -60,11 +60,18 @@ pip install -r requirements.txt
 ## STEP 2: CONFIGURE THE SYSTEM
 ## ──────────────────────────────────────────────────
 
-Open `config.py` and adjust:
+Create your local secrets file (it is gitignored, never committed):
+
+```bash
+copy .env.example .env
+```
+
+Fill in `DB_PASSWORD`, `ADMIN_PASSWORD` and `API_SECRET_KEY` in `.env`.
+
+Then open `config.py` and adjust:
 
 ```python
 CAMERA_SOURCE = 0           # 0 = default webcam, 1 = second camera
-ADMIN_PASSWORD = "admin123" # CHANGE THIS before deploying!
 RECOGNITION_TOLERANCE = 0.50  # 0.45 (strict) to 0.55 (lenient)
 DUPLICATE_LOG_INTERVAL_SECONDS = 30  # Don't re-log same person within 30s
 ```

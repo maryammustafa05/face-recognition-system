@@ -168,20 +168,21 @@ Password: admin123
 
 ## How to Change Admin Password
 
-### Method 1 — Change in config.py (Recommended)
+### Method 1 — Change in .env (Recommended)
 
-Open `config.py` and find:
+Passwords and keys are kept in a local `.env` file that is **not committed to git**.
+If you don't have one yet, copy the template:
 
-```python
-ADMIN_USERNAME = "admin"
-ADMIN_PASSWORD = "admin123"
+```bash
+copy .env.example .env      # Windows
+cp .env.example .env        # macOS / Linux
 ```
 
-Change to your desired credentials:
+Then edit `.env`:
 
-```python
-ADMIN_USERNAME = "your_username"
-ADMIN_PASSWORD = "your_strong_password"
+```
+ADMIN_USERNAME=your_username
+ADMIN_PASSWORD=your_strong_password
 ```
 
 Then **delete `data/faces.db`** so the system recreates it with the new hashed password on next run.
@@ -409,10 +410,10 @@ MIN_FACE_SIZE = 60             # Ignore faces smaller than 60 pixels
 # Logging
 DUPLICATE_LOG_INTERVAL_SECONDS = 60   # Don't log same person twice in 60 seconds
 
-# Admin
-ADMIN_USERNAME = "admin"
-ADMIN_PASSWORD = "admin123"   # Change this before deploying
 ```
+
+Secrets (database password, admin login, API secret key) are **not** in `config.py`.
+They are read from `.env` — see `.env.example`.
 
 ---
 

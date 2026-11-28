@@ -1,239 +1,253 @@
+"""
+camera.py - Multi-Camera Recognition Engine
+Each camera runs in its own background thread.
+CameraManager handles all cameras across companies.
+"""
 
 import cv2
 import threading
 import time
 from datetime import datetime
 
-from config import (
-    CAMERA_SOURCE, CAMERA_NAME, FRAME_SKIP,
-    DUPLICATE_LOG_INTERVAL_SECONDS
-)
+from config import FRAME_SKIP, DUPLICATE_LOG_INTERVAL_SECONDS, COSINE_THRESHOLD
 from database import (
-    load_all_face_encodings,
+    load_company_face_encodings,
     add_recognition_log,
     get_recent_log_time,
     add_pending_approval,
 )
-from face_utils import save_snapshot, recognize_faces_in_frame
+from face_utils import save_snapshot, recognize_faces_in_frame, _cosine_similarity
 
 
 class FaceRecognitionCamera:
-    """
-    Manages the live camera feed and face recognition loop.
+    def __init__(self, source, camera_id, camera_name, camera_location, company_id):
+        self.source          = source
+        self.camera_id       = camera_id
+        self.camera_name     = camera_name
+        self.camera_location = camera_location
+        self.company_id      = company_id
 
-    Usage:
-        cam = FaceRecognitionCamera()
-        cam.start()
-        # ... get frames via cam.get_current_frame()
-        cam.stop()
-    """
-
-    def __init__(self, source=None, camera_name=None):
-        self.source = source if source is not None else CAMERA_SOURCE
-        self.camera_name = camera_name or CAMERA_NAME
-
-        # Thread-safe state
-        self._lock = threading.Lock()
-        self._running = False
-        self._current_frame = None
+        self._lock           = threading.Lock()
+        self._running        = False
+        self._current_frame  = None
         self._current_results = []
-        self._thread = None
+        self._thread         = None
+        self._last_logged    = {}
+        self._recent_unknowns = []  # list of (embedding, datetime)
 
-        # Statistics
-        self.fps = 0
+        self.fps         = 0
         self.frame_count = 0
-        self.last_error = None
+        self.last_error  = None
 
-        # Face data (reloaded from DB on start)
         self.known_encodings = []
-        self.known_metadata = []
-
-        # Duplicate log prevention: {person_id: datetime}
-        self._last_logged = {}
-
-    # ── Public Interface ──────────────────────────────────────────────────────
+        self.known_metadata  = []
 
     def start(self):
-        """Start the recognition thread."""
         if self._running:
             return
-        self._reload_face_data()
+        self._reload_faces()
         self._running = True
-        self._thread = threading.Thread(target=self._recognition_loop, daemon=True)
+        self._thread  = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
-        print(f"[Camera] Started — source: {self.source}")
+        print(f"[Camera:{self.camera_name}] Started")
 
     def stop(self):
-        """Stop the recognition thread gracefully."""
         self._running = False
         if self._thread:
             self._thread.join(timeout=3)
-        print("[Camera] Stopped.")
+        print(f"[Camera:{self.camera_name}] Stopped")
 
     def is_running(self):
         return self._running
 
     def get_current_frame(self):
-        """Get the latest annotated frame (thread-safe)."""
         with self._lock:
             return self._current_frame.copy() if self._current_frame is not None else None
 
     def get_current_results(self):
-        """Get the latest recognition results (thread-safe)."""
         with self._lock:
             return list(self._current_results)
 
     def reload_faces(self):
-        """Reload face data from DB (call after registering a new person)."""
-        self._reload_face_data()
-        print(f"[Camera] Reloaded {len(self.known_encodings)} face(s).")
+        self._reload_faces()
 
-    # ── Internal Methods ──────────────────────────────────────────────────────
+    def _reload_faces(self):
+        self.known_encodings, self.known_metadata = load_company_face_encodings(self.company_id)
 
-    def _reload_face_data(self):
-        """Load all face encodings from the database."""
-        self.known_encodings, self.known_metadata = load_all_face_encodings()
-        print(f"[Camera] Loaded {len(self.known_encodings)} registered face(s).")
-
-    def _recognition_loop(self):
-        """
-        Main loop: read frames → detect + recognize faces → save logs.
-        Runs in a background thread.
-        """
-        cap = cv2.VideoCapture(self.source)
+    def _loop(self):
+        if isinstance(self.source, int):
+            cap = cv2.VideoCapture(self.source, cv2.CAP_DSHOW)
+        else:
+            cap = cv2.VideoCapture(self.source)
 
         if not cap.isOpened():
-            self.last_error = f"Cannot open camera source: {self.source}"
-            print(f"[Camera] ERROR: {self.last_error}")
+            self.last_error = f"Cannot open: {self.source}"
             self._running = False
             return
 
-        # Optimize camera settings
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # Reduce buffer lag
-        cap.set(cv2.CAP_PROP_FPS, 30)
-
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         frame_idx = 0
         fps_start = time.time()
 
         while self._running:
             ret, frame = cap.read()
-
             if not ret:
-                # Camera disconnected or stream ended
-                self.last_error = "Camera feed lost. Retrying..."
-                print(f"[Camera] Feed lost. Retrying in 2s...")
+                self.last_error = "Feed lost. Retrying..."
                 time.sleep(2)
                 cap.release()
-                cap = cv2.VideoCapture(self.source)
+                if isinstance(self.source, int):
+                    cap = cv2.VideoCapture(self.source, cv2.CAP_DSHOW)
+                else:
+                    cap = cv2.VideoCapture(self.source)
                 continue
 
             self.last_error = None
             frame_idx += 1
 
-            # Skip frames for performance (process every Nth frame)
             if frame_idx % FRAME_SKIP == 0:
                 results, annotated = recognize_faces_in_frame(
-                    frame,
-                    self.known_encodings,
-                    self.known_metadata
+                    frame, self.known_encodings, self.known_metadata
                 )
-
-                # Process recognition results
                 for result in results:
-                    self._handle_recognition(result, frame)
-
+                    self._handle(result, frame)
                 with self._lock:
-                    self._current_frame = annotated
+                    self._current_frame   = annotated
                     self._current_results = results
             else:
-                # Non-processed frame: show raw so feed stays smooth
                 with self._lock:
                     if self._current_frame is None:
                         self._current_frame = frame
 
-            # FPS calculation
             self.frame_count += 1
             elapsed = time.time() - fps_start
             if elapsed >= 1.0:
-                self.fps = round(self.frame_count / elapsed, 1)
+                self.fps         = round(self.frame_count / elapsed, 1)
                 self.frame_count = 0
-                fps_start = time.time()
+                fps_start        = time.time()
 
         cap.release()
 
-    def _handle_recognition(self, result, frame):
-        """
-        Called when a face is recognized (known or unknown).
-        - Known person → log the attendance
-        - Unknown person → save snapshot + add to pending approvals for admin review
-        """
+    def _is_recent_unknown(self, embedding, now):
+        """True if this unknown face was already logged within the interval."""
+        self._recent_unknowns = [
+            (emb, t) for emb, t in self._recent_unknowns
+            if (now - t).total_seconds() < DUPLICATE_LOG_INTERVAL_SECONDS
+        ]
+        if embedding is None:
+            return bool(self._recent_unknowns)
+        for emb, _ in self._recent_unknowns:
+            if _cosine_similarity(embedding, emb) >= COSINE_THRESHOLD:
+                return True
+        return False
+
+    def _handle(self, result, frame):
         person_id = result["person_id"]
-        now = datetime.now()
-
-        # Duplicate prevention — don't log same person twice within interval
-        last_time = self._last_logged.get(person_id)
-        if last_time:
-            elapsed = (now - last_time).total_seconds()
-            if elapsed < DUPLICATE_LOG_INTERVAL_SECONDS:
-                return
-
-        snapshot_path = ""
+        now       = datetime.now()
 
         if result["status"] == "Unknown":
-            # Save face snapshot
+            # All unknowns share person_id "UNKNOWN", so de-duplicate by face
+            # similarity instead — a different stranger still gets logged.
+            if self._is_recent_unknown(result.get("embedding"), now):
+                return
+        else:
+            last_time = self._last_logged.get(person_id)
+            if last_time:
+                if (now - last_time).total_seconds() < DUPLICATE_LOG_INTERVAL_SECONDS:
+                    return
+
+        snapshot_path = ""
+        if result["status"] == "Unknown":
             try:
                 top, right, bottom, left = result["location"]
-                face_crop = frame[top:bottom, left:right]
-                if face_crop.size > 0:
-                    snapshot_path = save_snapshot(face_crop, label="unknown")
-
-                    # Save to pending approvals for admin review
+                crop = frame[top:bottom, left:right]
+                if crop.size > 0:
+                    snapshot_path = save_snapshot(crop, label="unknown")
                     if result.get("embedding") is not None:
                         add_pending_approval(
+                            company_id=self.company_id,
                             snapshot_path=snapshot_path,
                             face_encoding=result["embedding"],
-                            camera_name=self.camera_name
+                            camera_name=self.camera_name,
+                            camera_location=self.camera_location
                         )
             except Exception as e:
-                print(f"[Camera] Could not save pending approval: {e}")
+                print(f"[Camera] Snapshot error: {e}")
 
-        # Always log the recognition event
         add_recognition_log(
+            company_id=self.company_id,
             person_id=result["person_id"],
             person_name=result["name"],
             department=result.get("department", ""),
+            camera_id=self.camera_id,
             camera_name=self.camera_name,
+            camera_location=self.camera_location,
             status=result["status"],
             confidence=result.get("confidence", 0.0),
             snapshot_path=snapshot_path,
         )
 
-        self._last_logged[person_id] = now
-        print(f"[Camera] Logged: {result['name']} ({result['status']}) at {now.strftime('%H:%M:%S')}")
+        if result["status"] == "Unknown":
+            if result.get("embedding") is not None:
+                self._recent_unknowns.append((result["embedding"], now))
+        else:
+            self._last_logged[person_id] = now
+        print(f"[{self.camera_name}] {result['name']} at {self.camera_location} — {result['status']}")
 
 
-# ─── Standalone Test ──────────────────────────────────────────────────────────
-# Run this file directly to test the camera without the dashboard:
-#   python camera.py
+class CameraManager:
+    """Manages all cameras across all companies."""
 
-if __name__ == "__main__":
-    from database import initialize_database, seed_admin
-    from config import ADMIN_USERNAME, ADMIN_PASSWORD
+    def __init__(self):
+        self._cameras = {}  # key: f"{company_id}_{camera_id}"
 
-    initialize_database()
-    seed_admin(ADMIN_USERNAME, ADMIN_PASSWORD)
+    def _key(self, company_id, camera_id):
+        return f"{company_id}_{camera_id}"
 
-    cam = FaceRecognitionCamera()
-    cam.start()
+    def start_camera(self, company_id, camera_id, source, name, location):
+        key = self._key(company_id, camera_id)
+        if key in self._cameras and self._cameras[key].is_running():
+            return
+        cam = FaceRecognitionCamera(
+            source=source, camera_id=camera_id,
+            camera_name=name, camera_location=location,
+            company_id=company_id
+        )
+        cam.start()
+        self._cameras[key] = cam
 
-    print("Press Q to quit.")
-    while True:
-        frame = cam.get_current_frame()
-        if frame is not None:
-            cv2.imshow("Face Recognition - Press Q to quit", frame)
+    def stop_camera(self, company_id, camera_id):
+        key = self._key(company_id, camera_id)
+        if key in self._cameras:
+            self._cameras[key].stop()
+            del self._cameras[key]
 
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
+    def stop_all_company(self, company_id):
+        keys = [k for k in self._cameras if k.startswith(f"{company_id}_")]
+        for key in keys:
+            self._cameras[key].stop()
+            del self._cameras[key]
 
-    cam.stop()
-    cv2.destroyAllWindows()
+    def stop_all(self):
+        for cam in self._cameras.values():
+            cam.stop()
+        self._cameras.clear()
+
+    def get_camera(self, company_id, camera_id):
+        return self._cameras.get(self._key(company_id, camera_id))
+
+    def get_company_cameras(self, company_id):
+        return {
+            k: v for k, v in self._cameras.items()
+            if k.startswith(f"{company_id}_")
+        }
+
+    def reload_faces_company(self, company_id):
+        for key, cam in self._cameras.items():
+            if key.startswith(f"{company_id}_"):
+                cam.reload_faces()
+
+    def running_count(self, company_id=None):
+        if company_id:
+            return sum(1 for k, c in self._cameras.items()
+                       if k.startswith(f"{company_id}_") and c.is_running())
+        return sum(1 for c in self._cameras.values() if c.is_running())
